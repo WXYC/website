@@ -112,7 +112,10 @@ describe('Playlist archive page', () => {
 		expect(screen.getByText('DOGA')).toBeDefined()
 		expect(screen.getByText('Sonamos')).toBeDefined()
 		expect(screen.getByText('Jessica Pratt')).toBeDefined()
-		expect(screen.getByText('(request)')).toBeDefined()
+		expect(
+			screen.getByText('Jessica Pratt').closest('tr').querySelector('td')
+				.textContent
+		).toContain('Listener request')
 	})
 
 	it('keeps each playlist collapsed behind its schedule line', async () => {
@@ -129,6 +132,19 @@ describe('Playlist archive page', () => {
 		expect(details[0].querySelector('summary').textContent).toContain(
 			'2 tracks'
 		)
+	})
+
+	it('paints the separator row a fill that reads as a band', async () => {
+		// Asserted from the DOM rather than from the page source: the
+		// source-level guard in `playlistContrast.test.js` sees only that the
+		// page paints a fill somewhere, not that this row still carries one.
+		render(<ArchivePlaylists />)
+
+		const cell = (await screen.findByText('TALKSET')).closest('td')
+		const fill = cell.className.match(/bg-white\/(\d+)/)
+
+		expect(fill).not.toBeNull()
+		expect(Number(fill[1]) / 100).toBeGreaterThanOrEqual(0.1)
 	})
 
 	it('renders talksets and breakpoints as separators rather than blank rows', async () => {
@@ -405,5 +421,62 @@ describe('Playlist archive page', () => {
 
 		await waitFor(() => expect(fetchMock).toHaveBeenCalled())
 		expect(fetchMock.mock.calls[0][1].credentials).toBe('omit')
+	})
+
+	it('sits the archived playlists on an opaque surface, not directly on the animated background', async () => {
+		// Text over the moving background has no stable contrast ratio, so some
+		// frames fall below legible. The surface makes contrast a constant
+		// instead — see WXYC/website#234.
+		mockFetchOnce(RANGE)
+		render(<ArchivePlaylists />)
+
+		const artist = await screen.findByText('Juana Molina')
+		expect(artist.closest('[data-readable-surface]')).not.toBeNull()
+	})
+
+	describe('rotation', () => {
+		it('marks a rotation playcut without naming the bin it came from', async () => {
+			mockFetchOnce(RANGE)
+			render(<ArchivePlaylists />)
+
+			const artist = await screen.findByText('Jessica Pratt')
+			const row = artist.closest('tr')
+			expect(row.textContent).toContain('In rotation')
+			// Word-bounded: the marker labels legitimately contain those
+			// letters ("Listener request"), a bare bin letter would not.
+			expect(row.querySelector('td').textContent).not.toMatch(/\b[HMLS]\b/)
+		})
+
+		it('leaves a non-rotation playcut unmarked', async () => {
+			// The RANGE fixture's first track carries no rotation_bin.
+			mockFetchOnce(RANGE)
+			render(<ArchivePlaylists />)
+
+			const row = (await screen.findByText('Juana Molina')).closest('tr')
+			expect(row.textContent).not.toContain('In rotation')
+		})
+	})
+
+	describe('row markers', () => {
+		it('prints a key naming both markers above the week', async () => {
+			mockFetchOnce(RANGE)
+			render(<ArchivePlaylists />)
+
+			const key = await screen.findByRole('list', {
+				name: /what the marks mean/i,
+			})
+			expect(key.textContent).toMatch(/in rotation/i)
+			expect(key.textContent).toMatch(/listener request/i)
+		})
+
+		it('marks a listener request in the leading column, not beside the label', async () => {
+			// The RANGE fixture's Jessica Pratt entry is flagged as a request.
+			mockFetchOnce(RANGE)
+			render(<ArchivePlaylists />)
+
+			const row = (await screen.findByText('Jessica Pratt')).closest('tr')
+			expect(row.textContent).not.toContain('(request)')
+			expect(row.querySelector('td').textContent).toContain('Listener request')
+		})
 	})
 })

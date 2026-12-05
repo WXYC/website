@@ -1,6 +1,18 @@
 import {describe, it, expect, vi, beforeEach, afterEach} from 'vitest'
-import {render, screen, act, fireEvent} from '@testing-library/react'
+import {render, screen, act, fireEvent, waitFor} from '@testing-library/react'
 import {createMockFetch, createTestLifecycle, testData} from './test-utils'
+
+const push = vi.fn()
+let routerQuery = {}
+let routerIsReady = true
+
+vi.mock('next/router', () => ({
+	useRouter: () => ({
+		isReady: routerIsReady,
+		query: routerQuery,
+		push,
+	}),
+}))
 
 vi.mock('next/head', () => ({
 	default: ({children}) => <>{children}</>,
@@ -37,7 +49,12 @@ async function advanceOneInterval() {
 
 const lifecycle = createTestLifecycle()
 
-beforeEach(lifecycle.beforeEach)
+beforeEach(() => {
+	lifecycle.beforeEach()
+	push.mockClear()
+	routerQuery = {}
+	routerIsReady = true
+})
 afterEach(() => {
 	lifecycle.afterEach()
 	vi.useRealTimers()
@@ -65,12 +82,59 @@ describe('Live playlist page', () => {
 		expect(screen.getByText('Sonamos')).toBeDefined()
 	})
 
+	it('dates every track row on the station clock, not the reader’s', async () => {
+		// 14:05 UTC is 10:05 AM in Chapel Hill on the 3rd. The test runs in
+		// whatever zone the machine is in, so a row dated by the reader's
+		// clock would drift and this assertion would catch it.
+		mockFetchOnce(envelope([track({add_time: '2026-08-03T14:05:00.000Z'})]))
+		render(<LivePlaylist />)
+		await flushPromises()
+
+		const row = screen.getByText('Juana Molina').closest('tr')
+		expect(row.textContent).toContain('08/03/2026')
+	})
+
+	it('leaves the date cell empty rather than printing a placeholder when add_time is unusable', async () => {
+		mockFetchOnce(envelope([track({add_time: null})]))
+		render(<LivePlaylist />)
+		await flushPromises()
+
+		const row = screen.getByText('Juana Molina').closest('tr')
+		const cells = [...row.querySelectorAll('td')]
+		expect(cells).toHaveLength(6)
+		expect(cells.at(-1).textContent).toBe('')
+	})
+
+	it('keeps a separator row spanning the full width of the widened table', async () => {
+		mockFetchOnce(
+			envelope([
+				track({id: 200, play_order: 2}),
+				{
+					id: 199,
+					show_id: 1,
+					play_order: 1,
+					add_time: '2026-08-03T13:00:00.000Z',
+					entry_type: 'talkset',
+					message: 'TALKSET',
+				},
+			])
+		)
+		render(<LivePlaylist />)
+		await flushPromises()
+
+		// The band is what makes these rows read as structure (#243); a
+		// colSpan left behind at 5 would silently open a gap in it.
+		const cell = screen.getByText('TALKSET').closest('td')
+		expect(cell.getAttribute('colspan')).toBe('6')
+	})
+
 	it('marks a requested track', async () => {
 		mockFetchOnce(envelope([track({request_flag: true})]))
 		render(<LivePlaylist />)
 		await flushPromises()
 
-		expect(screen.getByText('(request)')).toBeDefined()
+		const row = screen.getByText('Juana Molina').closest('tr')
+		expect(row.querySelector('td').textContent).toContain('Listener request')
 	})
 
 	it('renders a fetch failure as an alert rather than a blank page', async () => {
@@ -119,6 +183,36 @@ describe('Live playlist page', () => {
 		const alert = await screen.findByRole('alert')
 		expect(alert).toBeDefined()
 		expect(screen.queryByText(/nothing.*aired/i)).toBeNull()
+	})
+
+	it('paints the separator row a fill that reads as a band', async () => {
+		// The source-level guard in `playlistContrast.test.js` can only see
+		// that the page paints *a* fill somewhere — it cannot see whether the
+		// fill is still on this row. Delete the class here and that guard
+		// stays green, and on this page especially, because the stale-data
+		// banner paints the same `bg-white/10` and keeps a match alive. So
+		// the row asserts for itself, from the DOM it actually renders.
+		mockFetchOnce(
+			envelope([
+				track({id: 200, play_order: 2}),
+				{
+					id: 199,
+					show_id: 1,
+					play_order: 1,
+					add_time: '2026-08-10T22:57:31.357Z',
+					entry_type: 'talkset',
+					message: 'TALKSET',
+				},
+			])
+		)
+		render(<LivePlaylist />)
+		await flushPromises()
+
+		const cell = screen.getByText('TALKSET').closest('td')
+		const fill = cell.className.match(/bg-white\/(\d+)/)
+
+		expect(fill).not.toBeNull()
+		expect(Number(fill[1]) / 100).toBeGreaterThanOrEqual(0.1)
 	})
 
 	it('renders a non-track entry type without an undefined cell or a key warning', async () => {
@@ -223,11 +317,15 @@ describe('Live playlist page', () => {
 		render(<LivePlaylist />)
 		await flushPromises()
 
-		// show_start / show_end carry no `message`, so they render from the
-		// `entry_type` fallback — this is the assertion the pre-existing test
-		// omitted, leaving an empty-string regression undetected.
-		expect(screen.getByText(/show start/i)).toBeDefined()
-		expect(screen.getByText(/show end/i)).toBeDefined()
+		// show_start / show_end carry no `message` — they name the DJ in
+		// `dj_name`, and are labelled from it rather than from the wire token.
+		// Asserting the wording, not merely that the row is non-empty: the
+		// fallback these used to reach printed a legible-looking "show start"
+		// and so would have survived an emptiness check.
+		expect(screen.getByText('DJ Decent signed on at 6:39 PM')).toBeDefined()
+		expect(screen.getByText('DJ Decent signed off at 7:01 PM')).toBeDefined()
+		expect(screen.queryByText(/show start/i)).toBeNull()
+		expect(screen.queryByText(/show end/i)).toBeNull()
 		expect(screen.getByText(/DJ Guest joined/)).toBeDefined()
 		expect(screen.getByText(/DJ Guest left/)).toBeDefined()
 		expect(screen.getByText('--- 7:00 PM BREAKPOINT ---')).toBeDefined()
@@ -235,6 +333,344 @@ describe('Live playlist page', () => {
 			screen.getByText('Technical difficulties, back shortly')
 		).toBeDefined()
 		expect(screen.getByText('TALKSET')).toBeDefined()
+	})
+
+	describe('searching from the playlist', () => {
+		it('hands the query to the airplay search page rather than filtering what is on screen', async () => {
+			// A box that filtered the 50 rows on screen would look like it
+			// searched the archive and quietly not. Handing off means one
+			// search implementation, and everything `lib/flowsheetSearch.js`
+			// knows about field filters and paging depth applies to it.
+			mockFetchOnce(envelope([track()]))
+			render(<LivePlaylist />)
+			await flushPromises()
+
+			fireEvent.change(screen.getByRole('searchbox'), {
+				target: {value: 'Jessica Pratt'},
+			})
+			fireEvent.submit(screen.getByRole('search'))
+
+			expect(push).toHaveBeenCalledWith('/airplay-search?q=Jessica+Pratt')
+		})
+
+		it('encodes a query with search syntax in it', async () => {
+			mockFetchOnce(envelope([track()]))
+			render(<LivePlaylist />)
+			await flushPromises()
+
+			fireEvent.change(screen.getByRole('searchbox'), {
+				target: {value: 'artist:foo AND album:"bar"'},
+			})
+			fireEvent.submit(screen.getByRole('search'))
+
+			const [target] = push.mock.calls[0]
+			expect(new URL(target, 'https://wxyc.org').searchParams.get('q')).toBe(
+				'artist:foo AND album:"bar"'
+			)
+		})
+
+		it('does nothing on an empty submit rather than navigating away', async () => {
+			mockFetchOnce(envelope([track()]))
+			render(<LivePlaylist />)
+			await flushPromises()
+
+			fireEvent.submit(screen.getByRole('search'))
+
+			expect(push).not.toHaveBeenCalled()
+		})
+	})
+
+	describe('stepping back through sets', () => {
+		const signOn = {
+			id: 300,
+			show_id: 42,
+			play_order: 1,
+			add_time: '2026-08-10T22:39:10.563Z',
+			entry_type: 'show_start',
+			dj_name: 'DJ Decent',
+		}
+		const signOff = {
+			id: 309,
+			show_id: 42,
+			play_order: 9,
+			add_time: '2026-08-11T01:01:20.191Z',
+			entry_type: 'show_end',
+			dj_name: 'DJ Decent',
+		}
+		const setRows = [
+			signOff,
+			track({id: 305, show_id: 42, play_order: 5}),
+			signOn,
+		]
+
+		it('asks for one whole set, not a window of rows', async () => {
+			routerQuery = {set: '2'}
+			const fetchImpl = mockFetchOnce(setRows)
+			render(<LivePlaylist />)
+
+			await waitFor(() => expect(fetchImpl).toHaveBeenCalled())
+			const url = new URL(fetchImpl.mock.calls[0][0])
+			expect(url.searchParams.get('shows_limit')).toBe('1')
+			expect(url.searchParams.get('page')).toBe('2')
+		})
+
+		it('captions the set from its own delimiter rows', async () => {
+			// This endpoint branch returns no `shows` metadata, so a header
+			// that named the DJ some other way would be naming them from
+			// nothing.
+			routerQuery = {set: '1'}
+			mockFetchOnce(setRows)
+			render(<LivePlaylist />)
+
+			await screen.findByText('DJ Decent')
+			expect(screen.getByText(/08\/10\/2026/)).toBeDefined()
+			expect(screen.getByText(/6:39 PM – 9:01 PM/)).toBeDefined()
+		})
+
+		it('reads newest-first, like the landing view above it', async () => {
+			// Pinned deliberately. The archive page renders the same show
+			// chronologically and dj-site does too, so this looks like an
+			// oversight and has already been reported as one. It is not: the
+			// reading direction belongs to the page, and inverting the list
+			// when a reader steps back one set is the thing being avoided.
+			// Change it only on purpose.
+			routerQuery = {set: '1'}
+			mockFetchOnce(setRows)
+			render(<LivePlaylist />)
+			await screen.findByText('DJ Decent signed off at 9:01 PM')
+
+			const rows = [...document.querySelectorAll('tbody tr')]
+			expect(rows[0].textContent).toContain('signed off')
+			expect(rows.at(-1).textContent).toContain('signed on')
+		})
+
+		it('does not poll an archived set', async () => {
+			// A set that has already aired cannot change. Polling it every
+			// minute would be pure waste, and the landing view's whole reason
+			// for a 60s interval — that the current show is still being
+			// written — does not apply.
+			vi.useFakeTimers()
+			routerQuery = {set: '1'}
+			const fetchImpl = mockFetchOnce(setRows)
+			render(<LivePlaylist />)
+			await flushPromises()
+			await advanceOneInterval()
+			await advanceOneInterval()
+
+			expect(fetchImpl).toHaveBeenCalledTimes(1)
+		})
+
+		it('reports an empty set as empty, not as a failure, and keeps the way out', async () => {
+			// Backend answers a set with no rows — and paging past the oldest
+			// show — with the same 404. Neither is an outage, and neither is
+			// proof the archive has ended, so the navigation is untouched.
+			routerQuery = {set: '4000'}
+			mockFetchOnce({message: 'No Tracks found'}, {ok: false, status: 404})
+			render(<LivePlaylist />)
+
+			await screen.findByText(/Nothing was logged for this set/)
+			expect(screen.queryByRole('alert')).toBeNull()
+			expect(screen.getByRole('button', {name: /Previous set/})).toBeDefined()
+		})
+
+		it('renders a real failure as an alert that is not also a dead end', async () => {
+			routerQuery = {set: '1'}
+			mockFetchOnce(null, {ok: false, status: 503})
+			render(<LivePlaylist />)
+
+			const alert = await screen.findByRole('alert')
+			expect(alert.textContent).toContain('503')
+			expect(screen.getByRole('button', {name: /Previous set/})).toBeDefined()
+		})
+
+		it('keeps the controls reachable while the set is still loading', async () => {
+			// They used to be rendered only inside the loaded and errored
+			// branches, so the state you most want to leave — a slow or stuck
+			// load — was the one state with no way out of it.
+			routerQuery = {set: '2'}
+			global.fetch = vi.fn(() => new Promise(() => {}))
+			render(<LivePlaylist />)
+
+			expect(
+				screen.getByRole('navigation', {name: /move between sets/i})
+			).toBeDefined()
+			expect(screen.getByRole('status').textContent).toContain('Loading')
+		})
+
+		it('says the DJ is unknown, not that the set is unattributed', async () => {
+			// `lib/flowsheetRange.js` reserves those two words for different
+			// facts. "Unattributed" means rows that belong to no show, which
+			// this endpoint cannot return — it is addressed by show. Using it
+			// here would tell a reader something false about the data.
+			routerQuery = {set: '1'}
+			mockFetchOnce([
+				{
+					id: 400,
+					show_id: 42,
+					play_order: 1,
+					add_time: '2026-08-10T22:39:10.563Z',
+					entry_type: 'show_start',
+					dj_name: '',
+				},
+				track({id: 401, show_id: 42, play_order: 2}),
+			])
+			render(<LivePlaylist />)
+			await screen.findByText('Juana Molina')
+
+			expect(screen.getByText('Unknown DJ')).toBeDefined()
+			expect(screen.queryByText(/Unattributed/i)).toBeNull()
+		})
+
+		it('places the controls before the list in document order', async () => {
+			// On a set that can run to several hundred rows, navigation below
+			// the fold is navigation nobody finds.
+			routerQuery = {set: '1'}
+			mockFetchOnce(setRows)
+			render(<LivePlaylist />)
+			await screen.findByText('DJ Decent')
+
+			const nav = screen.getByRole('navigation', {name: /move between sets/i})
+			const table = document.querySelector('table')
+
+			expect(
+				nav.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING
+			).toBeTruthy()
+		})
+
+		it('offers one way out of the landing view, and names it for what it is', async () => {
+			// The landing view is a window of recent rows spanning several
+			// sets; a set is one show. Labelling both halves "page" would
+			// promise a sequence they do not share.
+			mockFetchOnce(envelope([track()]))
+			render(<LivePlaylist />)
+			await flushPromises()
+
+			const earlier = screen.getByRole('button', {name: /Earlier sets/})
+			expect(screen.queryByRole('button', {name: /Next set/})).toBeNull()
+
+			fireEvent.click(earlier)
+			expect(push).toHaveBeenCalledWith('/playlist?set=1', undefined, {
+				shallow: true,
+			})
+		})
+
+		it('returns to the landing view from the first set rather than calling it the next set', async () => {
+			routerQuery = {set: '1'}
+			mockFetchOnce(setRows)
+			render(<LivePlaylist />)
+			await screen.findByText('DJ Decent')
+
+			fireEvent.click(screen.getByRole('button', {name: /Now playing/}))
+			expect(push).toHaveBeenCalledWith('/playlist', undefined, {
+				shallow: true,
+			})
+		})
+
+		it('steps further back from a set', async () => {
+			routerQuery = {set: '3'}
+			mockFetchOnce(setRows)
+			render(<LivePlaylist />)
+			await screen.findByText('DJ Decent')
+
+			expect(screen.getByText('3 sets back')).toBeDefined()
+			fireEvent.click(screen.getByRole('button', {name: /Previous set/}))
+			expect(push).toHaveBeenCalledWith('/playlist?set=4', undefined, {
+				shallow: true,
+			})
+		})
+
+		it('does not render an archived set as the live playlist after Back', async () => {
+			// The regression #216 warned about, in a new place. `goToSet` is
+			// not the only thing that changes `setPage` — Back and Forward
+			// change `?set=` through the router-query effect, which calls no
+			// handler of ours. Every other test in this file drives the set
+			// through a button, so none of them can reach this path: the
+			// router mock's `push` never writes back to `routerQuery`.
+			routerQuery = {set: '1'}
+			// The landing fetch is left pending on purpose. The defect was that
+			// the archived set stayed on screen *while it was in flight*, with
+			// no spinner, so the assertion has to be made in that window
+			// rather than after fresh data has replaced it.
+			global.fetch = vi.fn((url) =>
+				String(url).includes('shows_limit')
+					? Promise.resolve({
+							ok: true,
+							status: 200,
+							json: () => Promise.resolve(setRows),
+						})
+					: new Promise(() => {})
+			)
+
+			const {rerender} = render(<LivePlaylist />)
+			await screen.findByText('DJ Decent')
+			expect(screen.getByText('Juana Molina')).toBeDefined()
+
+			// Back: the URL loses `?set=`, and nothing else happens.
+			routerQuery = {}
+			await act(async () => {
+				rerender(<LivePlaylist />)
+			})
+
+			// The heading has flipped, so the set's rows must not still be
+			// under it — neither captioned as live, nor with no spinner.
+			expect(screen.queryByText('DJ Decent')).toBeNull()
+			expect(screen.queryByText('Juana Molina')).toBeNull()
+			expect(screen.getByRole('status').textContent).toContain('Loading')
+		})
+
+		it('does not carry a failed set’s error onto the live playlist after Back', async () => {
+			// The sharper variant: `error` survives the same way `entries`
+			// does, so backing out of a set that 503'd put its alert under the
+			// "Live Playlist" heading.
+			routerQuery = {set: '1'}
+			// Landing fetch left pending for the same reason as above: if it
+			// resolves, `load` clears the error incidentally and the test
+			// passes whether or not the effect clears it on entry.
+			global.fetch = vi.fn((url) =>
+				String(url).includes('shows_limit')
+					? Promise.resolve({ok: false, status: 503, json: () => ({})})
+					: new Promise(() => {})
+			)
+
+			const {rerender} = render(<LivePlaylist />)
+			const alert = await screen.findByRole('alert')
+			expect(alert.textContent).toContain('503')
+
+			routerQuery = {}
+			await act(async () => {
+				rerender(<LivePlaylist />)
+			})
+
+			expect(screen.queryByRole('alert')).toBeNull()
+		})
+
+		it.each([['0'], ['-1'], ['1.5'], ['abc'], ['999999']])(
+			'treats ?set=%s as the landing view rather than as an error',
+			async (value) => {
+				routerQuery = {set: value}
+				const fetchImpl = mockFetchOnce(envelope([track()]))
+				render(<LivePlaylist />)
+				await waitFor(() => expect(fetchImpl).toHaveBeenCalled())
+
+				const url = new URL(fetchImpl.mock.calls[0][0])
+				expect(url.searchParams.get('shows_limit')).toBeNull()
+				expect(screen.getByRole('button', {name: /Earlier sets/})).toBeDefined()
+			}
+		)
+
+		it('waits for the router before fetching anything', async () => {
+			// On a static export the query string is empty on the first render.
+			// Fetching the landing view before reading it would spend a request
+			// on the wrong view for every shared set link.
+			routerIsReady = false
+			routerQuery = {set: '1'}
+			const fetchImpl = mockFetchOnce(setRows)
+			render(<LivePlaylist />)
+			await flushPromises()
+
+			expect(fetchImpl).not.toHaveBeenCalled()
+			expect(screen.getByRole('status').textContent).toContain('Loading')
+		})
 	})
 
 	it('shows who is currently on the air', async () => {
@@ -807,6 +1243,119 @@ describe('Live playlist page', () => {
 				await Promise.resolve()
 			})
 			expect(fetchMock).toHaveBeenCalledTimes(0)
+		})
+	})
+
+	it('sits the playlist on an opaque surface, not directly on the animated background', async () => {
+		// Text over the moving background has no stable contrast ratio, so some
+		// frames fall below legible. The surface makes contrast a constant
+		// instead — see WXYC/website#234.
+		mockFetchOnce(envelope([track()]))
+		render(<LivePlaylist />)
+		await flushPromises()
+
+		expect(
+			screen.getByRole('table').closest('[data-readable-surface]')
+		).not.toBeNull()
+	})
+
+	describe('rotation', () => {
+		it('marks a rotation playcut without naming the bin it came from', async () => {
+			// The public surface says a record was in rotation; which bin it sat
+			// in is library bookkeeping and not part of the answer.
+			mockFetchOnce(envelope([track({rotation_bin: 'H'})]))
+			render(<LivePlaylist />)
+			await flushPromises()
+
+			const row = screen.getByText('Juana Molina').closest('tr')
+			expect(row.textContent).toContain('In rotation')
+			// Word-bounded: the marker labels legitimately contain those
+			// letters ("Listener request"), a bare bin letter would not.
+			expect(row.querySelector('td').textContent).not.toMatch(/\b[HMLS]\b/)
+		})
+
+		it('marks every bin the same way', async () => {
+			mockFetchOnce(
+				envelope([
+					track({id: 1, rotation_bin: 'H'}),
+					track({id: 2, rotation_bin: 'M', track_title: 'Segunda'}),
+					track({id: 3, rotation_bin: 'L', track_title: 'Tercera'}),
+					track({id: 4, rotation_bin: 'S', track_title: 'Cuarta'}),
+				])
+			)
+			render(<LivePlaylist />)
+			await flushPromises()
+
+			expect(screen.getAllByText('In rotation')).toHaveLength(4)
+		})
+
+		it('leaves a non-rotation playcut unmarked', async () => {
+			mockFetchOnce(envelope([track({rotation_bin: null})]))
+			render(<LivePlaylist />)
+			await flushPromises()
+
+			expect(screen.queryByText('In rotation')).toBeNull()
+		})
+	})
+
+	describe('row markers', () => {
+		it('prints a key naming both markers above the list', async () => {
+			// The table header is sr-only, so without this a sighted reader has
+			// nothing on the page that says what a marker means.
+			mockFetchOnce(envelope([track({rotation_bin: 'H', request_flag: true})]))
+			render(<LivePlaylist />)
+			await flushPromises()
+
+			const key = screen.getByRole('list', {name: /what the marks mean/i})
+			expect(key.textContent).toMatch(/in rotation/i)
+			expect(key.textContent).toMatch(/listener request/i)
+		})
+
+		it('marks a listener request in the leading column, not beside the label', async () => {
+			mockFetchOnce(envelope([track({request_flag: true})]))
+			render(<LivePlaylist />)
+			await flushPromises()
+
+			const row = screen.getByText('Juana Molina').closest('tr')
+			expect(row.textContent).not.toContain('(request)')
+			expect(row.querySelector('td').textContent).toContain('Listener request')
+		})
+
+		it('carries both markers on a requested rotation play', async () => {
+			mockFetchOnce(envelope([track({rotation_bin: 'M', request_flag: true})]))
+			render(<LivePlaylist />)
+			await flushPromises()
+
+			const cell = screen
+				.getByText('Juana Molina')
+				.closest('tr')
+				.querySelector('td')
+			expect(cell.textContent).toContain('In rotation')
+			expect(cell.textContent).toContain('Listener request')
+		})
+
+		it('leaves the column empty for a plain play', async () => {
+			mockFetchOnce(
+				envelope([track({rotation_bin: null, request_flag: false})])
+			)
+			render(<LivePlaylist />)
+			await flushPromises()
+
+			const cell = screen
+				.getByText('Juana Molina')
+				.closest('tr')
+				.querySelector('td')
+			expect(cell.textContent.trim()).toBe('')
+		})
+
+		it('omits the key when there is nothing to mark', async () => {
+			mockFetchOnce(envelope([]))
+			render(<LivePlaylist />)
+			await flushPromises()
+
+			expect(
+				screen.queryByRole('list', {name: /what the marks mean/i})
+			).toBeNull()
 		})
 	})
 })

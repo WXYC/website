@@ -17,6 +17,7 @@ import {
 	isTrack,
 } from '../../lib/flowsheetRange'
 import {getCachedWeek, setCachedWeek} from '../../lib/weekCache'
+import ReadableSurface from '../../components/ReadableSurface'
 
 /**
  * Public historical playlist archive — the successor to
@@ -58,6 +59,73 @@ function weekFromQuery(value, today) {
 	return clampWeekToArchive(value, today)
 }
 
+/**
+ * The marks a track row can carry in its leading column, and the words the
+ * key below the heading uses for them.
+ *
+ * Both are flags about a single play, so they share one column rather than
+ * being scattered across the row — a request used to be the literal text
+ * "(request)" three columns over, in a different vocabulary from the rotation
+ * mark. The bin a rotation play came from is deliberately not named: that is
+ * the library's own H/M/L/S weighting (wxyc-shared/api.yaml `RotationBin`),
+ * internal bookkeeping about how hard a record is being pushed rather than
+ * anything a listener reading a playlist is asking. See WXYC/website#236 and
+ * #239.
+ */
+const ROW_MARKERS = [
+	{
+		glyph: '\u25CF',
+		label: 'In rotation',
+		has: (entry) => Boolean(entry.rotation_bin),
+	},
+	{
+		glyph: '\u2605',
+		label: 'Listener request',
+		has: (entry) => Boolean(entry.request_flag),
+	},
+]
+
+/**
+ * The leading cell's marks for one track.
+ *
+ * Each mark keeps `sr-only` text of its own. The key is a visual aid, and a
+ * screen reader working through a table has no way back up the page to
+ * interpret a bare glyph — worse here than elsewhere, because the header row
+ * on these tables is itself `sr-only`.
+ */
+function RowMarkers({entry}) {
+	return (
+		<span className="inline-flex items-center justify-center gap-1">
+			{ROW_MARKERS.filter((marker) => marker.has(entry)).map((marker) => (
+				<span key={marker.label}>
+					<span aria-hidden="true" title={marker.label}>
+						{marker.glyph}
+					</span>
+					<span className="sr-only">{marker.label}</span>
+				</span>
+			))}
+		</span>
+	)
+}
+
+/** What the marks mean, printed once above the list. */
+function MarkerKey() {
+	return (
+		<ul
+			role="list"
+			aria-label="What the marks mean"
+			className="mb-4 flex flex-wrap gap-x-5 gap-y-1 text-sm text-white/60"
+		>
+			{ROW_MARKERS.map((marker) => (
+				<li key={marker.label}>
+					<span aria-hidden="true">{marker.glyph}</span>{' '}
+					{marker.label.toLowerCase()}
+				</li>
+			))}
+		</ul>
+	)
+}
+
 function EntryRow({entry}) {
 	if (!isTrack(entry)) {
 		const message = describeNonTrackEntry(entry)
@@ -65,7 +133,7 @@ function EntryRow({entry}) {
 			<tr>
 				<td
 					colSpan={5}
-					className="bg-white/5 px-3 py-1 text-center text-xs uppercase tracking-wide text-white/50"
+					className="bg-white/10 px-3 py-1 text-center text-xs tracking-wide text-white/70"
 				>
 					{message}
 				</td>
@@ -76,19 +144,12 @@ function EntryRow({entry}) {
 	return (
 		<tr className="border-b border-white/10 last:border-0">
 			<td className="px-3 py-1.5 text-center text-xs text-white/60">
-				{entry.rotation_bin || ''}
+				<RowMarkers entry={entry} />
 			</td>
 			<td className="px-3 py-1.5">{entry.artist_name}</td>
 			<td className="px-3 py-1.5">{entry.track_title}</td>
 			<td className="px-3 py-1.5 text-white/70">{entry.album_title}</td>
-			<td className="px-3 py-1.5 text-white/70">
-				{entry.record_label}
-				{entry.request_flag ? (
-					<span className="ml-1 text-white/50" title="Listener request">
-						(request)
-					</span>
-				) : null}
-			</td>
+			<td className="px-3 py-1.5 text-white/70">{entry.record_label}</td>
 		</tr>
 	)
 }
@@ -131,7 +192,7 @@ function ShowBlock({show}) {
 						{airTime}
 					</span>
 				) : null}
-				<span className="ml-2 text-sm font-normal text-white/40">
+				<span className="ml-2 text-sm font-normal text-white/50">
 					{trackCount} {trackCount === 1 ? 'track' : 'tracks'}
 				</span>
 			</summary>
@@ -287,80 +348,89 @@ const ArchivePlaylists = () => {
 			</Head>
 
 			<div className="mx-auto w-full px-4 pb-16 sm:w-5/6">
-				<h1 className="kallisto mb-2 text-5xl">Playlist Archive</h1>
-				<p className="mb-6 text-white/70">
-					Every show WXYC has logged, week by week. Use the date picker to jump
-					anywhere back to 2004.
-				</p>
+				<ReadableSurface>
+					<h1 className="kallisto mb-2 text-5xl">Playlist Archive</h1>
+					<p className="mb-6 text-white/70">
+						Every show WXYC has logged, week by week. Use the date picker to
+						jump anywhere back to 2004.
+					</p>
 
-				<div className="mb-8 flex flex-wrap items-center gap-3">
-					<button
-						type="button"
-						onClick={() => goToWeek(previousWeek)}
-						disabled={!canGoBack}
-						className="rounded border border-white/30 px-3 py-1 disabled:cursor-not-allowed disabled:opacity-40"
-					>
-						← Previous week
-					</button>
-					<label className="flex items-center gap-2">
-						<span className="sr-only">Jump to a date</span>
-						<input
-							type="date"
-							value={navWeek}
-							min={EARLIEST_ARCHIVE_DATE}
-							max={today}
-							onChange={(event) => {
-								const picked = weekFromQuery(event.target.value, today)
-								if (picked) goToWeek(picked)
-							}}
-							className="rounded border border-white/30 bg-transparent px-2 py-1"
-						/>
-					</label>
-					<button
-						type="button"
-						onClick={() => goToWeek(nextWeek)}
-						disabled={!canGoForward}
-						className="rounded border border-white/30 px-3 py-1 disabled:cursor-not-allowed disabled:opacity-40"
-					>
-						Next week →
-					</button>
-				</div>
-
-				{week !== null ? (
-					<h2 className="mb-6 text-xl text-white/80">
-						Week of {formatCalendarDate(week, {weekday: undefined})}
-						{!isLoading && !error ? (
-							<span className="ml-2 text-base text-white/50">
-								{totalTracks} {totalTracks === 1 ? 'track' : 'tracks'}
-							</span>
-						) : null}
-					</h2>
-				) : null}
-
-				{isLoading ? (
-					<p role="status">Loading playlists…</p>
-				) : error ? (
-					<div role="alert">
-						<p className="mb-2">{error}</p>
+					<div className="mb-8 flex flex-wrap items-center gap-3">
 						<button
 							type="button"
-							onClick={() => setReloadToken((n) => n + 1)}
-							className="rounded border border-white/30 px-3 py-1"
+							onClick={() => goToWeek(previousWeek)}
+							disabled={!canGoBack}
+							className="rounded border border-white/30 px-3 py-1 disabled:cursor-not-allowed disabled:opacity-40"
 						>
-							Retry
+							← Previous week
+						</button>
+						<label className="flex items-center gap-2">
+							<span className="sr-only">Jump to a date</span>
+							<input
+								type="date"
+								value={navWeek}
+								min={EARLIEST_ARCHIVE_DATE}
+								max={today}
+								onChange={(event) => {
+									const picked = weekFromQuery(event.target.value, today)
+									if (picked) goToWeek(picked)
+								}}
+								className="rounded border border-white/30 bg-transparent px-2 py-1"
+							/>
+						</label>
+						<button
+							type="button"
+							onClick={() => goToWeek(nextWeek)}
+							disabled={!canGoForward}
+							className="rounded border border-white/30 px-3 py-1 disabled:cursor-not-allowed disabled:opacity-40"
+						>
+							Next week →
 						</button>
 					</div>
-				) : days && days.every((day) => day.shows.length === 0) ? (
-					<p>
-						{week >= currentWeek
-							? 'Nothing has aired yet this week.'
-							: 'No playlists were recorded this week.'}
-					</p>
-				) : (
-					(days ?? []).map((day) => (
-						<DayBlock key={day.date} day={day} isFuture={day.date > today} />
-					))
-				)}
+
+					{week !== null ? (
+						<h2 className="mb-6 text-xl text-white/80">
+							Week of {formatCalendarDate(week, {weekday: undefined})}
+							{!isLoading && !error ? (
+								<span className="ml-2 text-base text-white/50">
+									{totalTracks} {totalTracks === 1 ? 'track' : 'tracks'}
+								</span>
+							) : null}
+						</h2>
+					) : null}
+
+					{isLoading ? (
+						<p role="status">Loading playlists…</p>
+					) : error ? (
+						<div role="alert">
+							<p className="mb-2">{error}</p>
+							<button
+								type="button"
+								onClick={() => setReloadToken((n) => n + 1)}
+								className="rounded border border-white/30 px-3 py-1"
+							>
+								Retry
+							</button>
+						</div>
+					) : days && days.every((day) => day.shows.length === 0) ? (
+						<p>
+							{week >= currentWeek
+								? 'Nothing has aired yet this week.'
+								: 'No playlists were recorded this week.'}
+						</p>
+					) : (
+						<>
+							<MarkerKey />
+							{(days ?? []).map((day) => (
+								<DayBlock
+									key={day.date}
+									day={day}
+									isFuture={day.date > today}
+								/>
+							))}
+						</>
+					)}
+				</ReadableSurface>
 			</div>
 		</>
 	)

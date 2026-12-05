@@ -1,8 +1,9 @@
-# Sample workflow for building and deploying a Next.js site to GitHub Pages
+# Builds the Next.js static export and deploys it to Cloudflare Workers.
 #
-# To get started with Next.js see: https://nextjs.org/docs/getting-started
-#
-name: Deploy Next.js site to Pages
+# wxyc.org is served by the assets-only Worker `wxyc-website-production`,
+# which claims the `wxyc.org/*` route declared in wrangler.jsonc's
+# env.production. GitHub Pages was retired in WXYC/website#262.
+name: Deploy to Cloudflare
 
 on:
   # Runs on pushes targeting the default branch
@@ -12,16 +13,17 @@ on:
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
 
-# Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages
+# Workflow-level GITHUB_TOKEN scope. Nothing here deploys via GITHUB_TOKEN
+# any more — the Cloudflare deploy authenticates with its own repo secret —
+# so contents:read is the floor. Re-adding pages:write would only re-arm the
+# retired pipeline.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 # Allow only one concurrent deployment, skipping runs queued between the run in-progress and latest queued.
 # However, do NOT cancel in-progress runs as we want to allow these production deployments to complete.
 concurrency:
-  group: 'pages'
+  group: 'cloudflare'
   cancel-in-progress: false
 
 jobs:
@@ -53,14 +55,6 @@ jobs:
         with:
           node-version: '24'
           cache: ${{ steps.detect-package-manager.outputs.manager }}
-      - name: Setup Pages
-        uses: actions/configure-pages@v6
-        with:
-          # Automatically inject basePath in your Next.js configuration file and disable
-          # server side image optimization (https://nextjs.org/docs/api-reference/next/image#unoptimized).
-          #
-          # You may remove this line if you want to manage the configuration yourself.
-          static_site_generator: next
       - name: Restore cache
         uses: actions/cache@v5
         with:
@@ -80,25 +74,75 @@ jobs:
           SEARCH_TOKEN: ${{ secrets.SEARCH_TOKEN }}
           NEXT_PUBLIC_POSTHOG_KEY: ${{ secrets.NEXT_PUBLIC_POSTHOG_KEY }}
           NEXT_PUBLIC_POSTHOG_HOST: ${{ secrets.NEXT_PUBLIC_POSTHOG_HOST }}
-        run: npx tinacms build 
+        run: npx tinacms build
       - name: Build with Next.js
         env:
           NEXT_PUBLIC_POSTHOG_KEY: ${{ secrets.NEXT_PUBLIC_POSTHOG_KEY }}
           NEXT_PUBLIC_POSTHOG_HOST: ${{ secrets.NEXT_PUBLIC_POSTHOG_HOST }}
         run: ${{ steps.detect-package-manager.outputs.runner }} next build
-      - name: Upload artifact
-        uses: actions/upload-pages-artifact@v5
+      - name: Generate sitemap
+        # Order is load-bearing: after next build (it enumerates the built
+        # pages) and before the tar, which is what the deploy job uploads.
+        run: python3 scripts/generate-sitemap.py
+      - name: Pack Cloudflare assets artifact
+        # upload-artifact validates every filename and rejects the : " < > |
+        # * ? punctuation that exists under public/uploads (36 files), so
+        # hand it a single tar instead. The tar also carries
+        # out/.assetsignore, which must survive the hand-off or the Workers
+        # deploy fails on the file it exists to exclude.
+        run: tar -cf "$RUNNER_TEMP/cloudflare-assets.tar" -C out .
+      - name: Upload Cloudflare assets artifact
+        uses: actions/upload-artifact@v7
         with:
-          path: ./out
+          name: cloudflare-assets
+          path: ${{ runner.temp }}/cloudflare-assets.tar
+          # Already-compressed media; gzip only burns CPU.
+          compression-level: 0
+          retention-days: 1
 
-  # Deployment job
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  # Cloudflare Workers PRODUCTION deploy (WXYC/website#262): claims the
+  # wxyc.org/* route declared in wrangler.jsonc's env.production. This is now
+  # the only deploy path — the GitHub Pages job it used to run beside was
+  # retired with the rest of that pipeline. Kept as its own job so the deploy
+  # stays separable from the build. Step order matters — checkout runs
+  # `git clean`, which would wipe a previously downloaded out/ (it is
+  # gitignored).
+  deploy-cloudflare:
     runs-on: ubuntu-latest
     needs: build
+    # workflow_dispatch can fire from any ref; never deploy a branch.
+    if: github.ref == 'refs/heads/main'
+    # Job-scoped floor, restated rather than inherited: the job holding the
+    # Cloudflare token should carry no GITHUB_TOKEN write of any kind.
+    permissions:
+      contents: read
     steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v5
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built site
+        uses: actions/download-artifact@v8
+        with:
+          name: cloudflare-assets
+          path: ${{ runner.temp }}
+      - name: Unpack built site
+        run: mkdir -p out && tar -xf "$RUNNER_TEMP/cloudflare-assets.tar" -C out
+      - name: Guard asset sizes
+        # TinaCMS Cloud commits editor uploads straight to main with no PR,
+        # so this is the only run that can catch an oversized upload before
+        # it fails the deploy. Guard file only — the full jsdom suite must
+        # not gate a content publish.
+        run: npx --no-install vitest run __tests__/asset-size-guard.test.js
+        env:
+          ASSET_GUARD_ROOT: out
+      - name: Deploy to Cloudflare Workers
+        run: npm run deploy:production
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
