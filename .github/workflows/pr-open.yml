@@ -54,6 +54,19 @@ jobs:
             ${{ runner.os }}-nextjs-${{ hashFiles('**/package-lock.json', '**/yarn.lock') }}-
       - name: Install dependencies
         run: ${{ steps.detect-package-manager.outputs.manager }} ${{ steps.detect-package-manager.outputs.command }}
+      - name: Check tina/tina-lock.json is current
+        # tina-lock.json is what TinaCloud indexes. If this PR makes the CLI
+        # compile a different schema (a Tina dependency bump, or a schema edit
+        # in tina/), main's `tinacms build` fails its cloud check and every
+        # deploy stops (#285, #288). The local-mode build below never runs that
+        # check, so regenerate the lock here and fail on any drift.
+        run: |
+          npx tinacms dev --no-server --noTelemetry > /dev/null
+          if ! git diff --quiet -- tina/tina-lock.json; then
+            echo "::error file=tina/tina-lock.json::tina-lock.json is stale. Run 'npx tinacms dev --no-server --noTelemetry' and commit tina/tina-lock.json."
+            git diff --stat -- tina/tina-lock.json
+            exit 1
+          fi
       - name: Run tests
         run: npm test
       - name: Build with TinaCMS (local mode)

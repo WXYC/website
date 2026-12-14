@@ -40,7 +40,7 @@ Content lives in `content/` (`page`, `blog`, `archive`, `category` collections; 
 Two consequences worth knowing:
 
 - `tina/__generated__/` is gitignored and absent when `npm test` runs, so a test must never import a page that imports the generated client. Keep markup in a component and let the page be Tina wiring only (`pages/50th.jsx` + `components/FiftiethAnniversary.jsx` is the pattern).
-- Changing a collection schema requires a regenerated `tina/tina-lock.json`, or the deploy fails.
+- Changing a collection schema, or bumping any Tina package, requires a regenerated `tina/tina-lock.json` (`npx tinacms dev --no-server --noTelemetry`), or the deploy fails. PR CI regenerates the lock and fails on drift ([#288](https://github.com/WXYC/website/issues/288)); for a failing dependabot PR, check out its branch, regenerate, and push the lock.
 
 ## Gotchas
 
